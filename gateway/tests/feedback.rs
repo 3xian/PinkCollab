@@ -311,6 +311,499 @@ async fn every_delivered_answer_is_exact_live_once_and_survives_gateway_reopen()
 }
 
 #[tokio::test]
+async fn ask_form_projects_html_and_delivers_structured_data_or_cancellation() {
+    let h = Harness::new(1, vec![]).await;
+    let client = reqwest::Client::new();
+    let credential = h.pair().await;
+    let cwd = h.cwd("ask-form");
+    let session = create_session(&client, &h, &credential, &cwd).await;
+    let html = r#"<form><label>Note<input name="note"></label><input type="number" name="count"><select multiple name="tags"><option>first</option><option>第二</option></select></form>"#;
+    let data = json!({"note":"  exact\n中文  ","count":-2.5,"tags":["第二","first"]});
+    let mut generation = Value::Null;
+    for (prompt, answer, fields) in [
+        ("ask", "submit", json!({"data":data})),
+        ("ask-again", "cancel", json!({"cancelled":true})),
+    ] {
+        post(
+            &client,
+            &session,
+            &credential,
+            &json!({"type":"prompt","commandId":prompt,"generation":generation,
+                "message":format!("ask form:{html}")}),
+        )
+        .await;
+        let waiting = wait_runtime(&client, &session, &credential, "waiting_input").await;
+        generation = waiting["generation"].clone();
+        assert_eq!(
+            waiting["pendingInputs"],
+            json!([{"id":"form-1","type":"form","text":"OMP form","options":[],"html":html}])
+        );
+        let command = |id: &str, fields: &Value| {
+            let mut body = json!({"type":"respond","generation":waiting["generation"],
+                "commandId":id,"inputRequestId":"form-1"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            body
+        };
+        if answer == "submit" {
+            for invalid in [
+                json!({"data":null}),
+                json!({"data":[]}),
+                json!({"data":{"x":true}}),
+                json!({"data":{"x":null}}),
+                json!({"data":{"x":{}}}),
+                json!({"data":{"x":["a",1]}}),
+                json!({"data":{},"cancelled":true}),
+                json!({"data":{},"value":"scalar"}),
+                json!({"data":{},"confirmed":true}),
+            ] {
+                let rejected = client
+                    .post(format!("{session}/commands"))
+                    .bearer_auth(&credential)
+                    .json(&command("invalid", &invalid))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(rejected.status().is_client_error(), "{invalid}");
+            }
+            post(
+                &client,
+                &session,
+                &credential,
+                &command("scalar", &json!({"value":"wrong"})),
+            )
+            .await;
+            assert_eq!(
+                terminal(&client, &session, &credential, "scalar").await["error"]["code"],
+                "invalid_answer"
+            );
+            assert!(
+                !std::path::Path::new(&cwd)
+                    .join("last-input-response.json")
+                    .exists()
+            );
+        }
+        post(&client, &session, &credential, &command(answer, &fields)).await;
+        assert_eq!(
+            terminal(&client, &session, &credential, answer).await["state"],
+            "succeeded"
+        );
+        wait_operation(
+            &client,
+            &format!("{session}/operations/{prompt}"),
+            &credential,
+            "succeeded",
+        )
+        .await;
+        let received: Value = serde_json::from_slice(
+            &std::fs::read(std::path::Path::new(&cwd).join("last-input-response.json")).unwrap(),
+        )
+        .unwrap();
+        let mut expected = json!({"type":"extension_ui_response","id":"form-1"});
+        expected
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        assert_eq!(received, expected);
+        let saved = feedback(&get(&client, &format!("{session}/history"), &credential).await);
+        let item = saved.last().unwrap();
+        assert_eq!(item["detail"], "OMP form");
+        if answer == "submit" {
+            assert_eq!(saved.len(), 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(item["text"].as_str().unwrap()).unwrap(),
+                data
+            );
+        } else {
+            assert_eq!(saved.len(), 2);
+            assert_eq!(item["text"], "Cancelled");
+        }
+        assert_eq!(
+            get(&client, &session, &credential).await["runtime"]["pendingInputs"],
+            json!([])
+        );
+    }
+    command_succeeds(
+        &client,
+        &session,
+        &credential,
+        "stop",
+        json!({"type":"stop_runtime","generation":generation}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn startup_forms_are_cancelled_before_ready_and_before_state() {
+    let h = Harness::new(1, vec!["--rpc-v2".into(), "--startup-forms".into()]).await;
+    let client = reqwest::Client::new();
+    let credential = h.pair().await;
+    let session = create_session(&client, &h, &credential, &h.cwd("startup-forms")).await;
+    command_succeeds(
+        &client,
+        &session,
+        &credential,
+        "start",
+        json!({"type":"start_runtime"}),
+    )
+    .await;
+    let snapshot = get(&client, &session, &credential).await;
+    assert_eq!(snapshot["runtime"]["state"], "idle");
+    assert_eq!(snapshot["runtime"]["pendingInputs"], json!([]));
+    let notices = snapshot["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["kind"] == "system" && item["text"].as_str().unwrap().contains("runtime startup")
+        })
+        .count();
+    assert_eq!(notices, 2);
+    assert!(feedback(&get(&client, &format!("{session}/history"), &credential).await).is_empty());
+    command_succeeds(
+        &client,
+        &session,
+        &credential,
+        "stop",
+        json!({"type":"stop_runtime","generation":snapshot["runtime"]["generation"]}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oversized_and_aggregate_forms_are_cancelled_without_publishing_or_recording_an_answer() {
+    let h = Harness::new(1, vec!["--rpc-v2".into()]).await;
+    let client = reqwest::Client::new();
+    let credential = h.pair().await;
+    let cwd = h.cwd("form-limits");
+    let session = create_session(&client, &h, &credential, &cwd).await;
+    let id = session.rsplit('/').next().unwrap();
+    let sequence = h.bus.sequence(Some(id));
+    command_succeeds(
+        &client,
+        &session,
+        &credential,
+        "start",
+        json!({"type":"start_runtime"}),
+    )
+    .await;
+    let generation = runtime_generation(&client, &session, &credential).await;
+    for (command, message, rejected) in [
+        ("single", "ask oversized form", "oversized"),
+        ("aggregate", "ask aggregate forms", "over-budget"),
+    ] {
+        post(
+            &client,
+            &session,
+            &credential,
+            &json!({
+                "type":"prompt","generation":generation,"commandId":command,"message":message
+            }),
+        )
+        .await;
+        wait_operation(
+            &client,
+            &format!("{session}/operations/{command}"),
+            &credential,
+            "succeeded",
+        )
+        .await;
+        let sent =
+            std::fs::read(std::path::Path::new(&cwd).join("last-input-response.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&sent).unwrap(),
+            json!({"type":"extension_ui_response","id":rejected,"cancelled":true})
+        );
+        let snapshot = get(&client, &session, &credential).await;
+        let pending = snapshot["runtime"]["pendingInputs"].as_array().unwrap();
+        if command == "single" {
+            assert!(pending.is_empty());
+        } else {
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0]["id"], "kept");
+        }
+        assert!(
+            snapshot["timeline"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["kind"] == "system"
+                    && item["text"].as_str().unwrap().contains("512 KiB"))
+        );
+        assert!(
+            snapshot["timeline"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["kind"] != "feedback")
+        );
+        assert!(
+            feedback(&get(&client, &format!("{session}/history"), &credential).await).is_empty()
+        );
+    }
+    for update in h.bus.replay(&h.bus.epoch, sequence, Some(id)).unwrap() {
+        if let Event::Update { event, .. } = update
+            && let ServerEvent::SessionState { summary, .. } = &*event
+            && let Some(runtime) = &summary.runtime
+        {
+            assert!(runtime.pending_inputs.iter().all(|item| item.id == "kept"));
+            assert!(serde_json::to_vec(&runtime.pending_inputs).unwrap().len() <= 512 * 1024);
+        }
+    }
+    command_succeeds(
+        &client,
+        &session,
+        &credential,
+        "answer",
+        json!({"type":"respond","generation":generation,"inputRequestId":"kept","data":{"q":"ok"}}),
+    )
+    .await;
+    assert_eq!(
+        feedback(&get(&client, &format!("{session}/history"), &credential).await).len(),
+        1
+    );
+    command_succeeds(
+        &client,
+        &session,
+        &credential,
+        "stop",
+        json!({"type":"stop_runtime","generation":generation}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn failed_form_cancellation_does_not_record_feedback_or_affect_a_replacement_runtime() {
+    let h = Harness::new(1, vec!["--rpc-v2".into()]).await;
+    let client = reqwest::Client::new();
+    let credential = h.pair().await;
+    let session = create_session(&client, &h, &credential, &h.cwd("failed-form-cancel")).await;
+    let id = session.rsplit('/').next().unwrap();
+    command_succeeds(
+        &client,
+        &session,
+        &credential,
+        "start",
+        json!({"type":"start_runtime"}),
+    )
+    .await;
+    let old = runtime_generation(&client, &session, &credential).await;
+    let sequence = h.bus.sequence(Some(id));
+    post(
+        &client,
+        &session,
+        &credential,
+        &json!({"type":"prompt","commandId":"broken",
+        "generation":old,"message":"ask unwriteable form cancellation"}),
+    )
+    .await;
+    assert_eq!(
+        terminal(&client, &session, &credential, "broken").await["state"],
+        "unknown"
+    );
+    let events = h.bus.replay(&h.bus.epoch, sequence, Some(id)).unwrap();
+    assert!(events.iter().any(|update| matches!(update, Event::Update { event, .. }
+        if matches!(&**event, ServerEvent::Timeline { upsert, .. } if upsert.iter().any(|item|
+            item.kind == "system" && item.text.contains("could not deliver OMP form cancellation"))))));
+    assert!(feedback(&get(&client, &format!("{session}/history"), &credential).await).is_empty());
+
+    post(
+        &client,
+        &session,
+        &credential,
+        &json!({"type":"prompt","commandId":"retry",
+        "message":"ask form:<input name=q>"}),
+    )
+    .await;
+    let waiting = wait_runtime(&client, &session, &credential, "waiting_input").await;
+    assert_ne!(waiting["generation"], old);
+    post(
+        &client,
+        &session,
+        &credential,
+        &json!({"type":"respond","commandId":"stale",
+        "generation":old,"inputRequestId":"form-1","cancelled":true}),
+    )
+    .await;
+    assert_eq!(
+        terminal(&client, &session, &credential, "stale").await["error"]["code"],
+        "generation_mismatch"
+    );
+    assert_eq!(
+        get(&client, &session, &credential).await["runtime"]["pendingInputs"],
+        waiting["pendingInputs"]
+    );
+    command_succeeds(
+        &client,
+        &session,
+        &credential,
+        "answer",
+        json!({"type":"respond",
+        "generation":waiting["generation"],"inputRequestId":"form-1","data":{"q":"ok"}}),
+    )
+    .await;
+    wait_operation(
+        &client,
+        &format!("{session}/operations/retry"),
+        &credential,
+        "succeeded",
+    )
+    .await;
+    assert_eq!(
+        feedback(&get(&client, &format!("{session}/history"), &credential).await).len(),
+        1
+    );
+    command_succeeds(
+        &client,
+        &session,
+        &credential,
+        "stop",
+        json!({"type":"stop_runtime","generation":waiting["generation"]}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn ui_metadata_survives_projection_and_sensitive_answers_only_reach_omp() {
+    let h = Harness::new(1, vec![]).await;
+    let client = reqwest::Client::new();
+    let credential = h.pair().await;
+    let cwd = h.cwd("ui-feedback");
+    let session = create_session(&client, &h, &credential, &cwd).await;
+    let session_id = session.rsplit('/').next().unwrap();
+    let client_id = h.store.client_id(&credential).unwrap();
+    let secret = "  sensitive-λ-never-in-history\n";
+    let secret_form = json!({"data":{"credential":secret,"other":"private-companion-value"}});
+    let cases = [
+        (
+            json!({"method":"input","title":"Token","placeholder":"Paste a token","secret":true}),
+            json!({"value":secret}),
+            "[redacted]",
+        ),
+        (
+            json!({"method":"confirm","title":"Delete?","message":"This affects two files.\nProceed?"}),
+            json!({"confirmed":false}),
+            "Declined",
+        ),
+        (
+            json!({"method":"editor","title":"Edit","prefill":" first\nsecond "}),
+            json!({"value":"changed"}),
+            "changed",
+        ),
+        (
+            json!({"method":"select","title":"Pick","options":["a","b"," Done "],
+                "optionDetails":[{},{"description":"Second choice"},{"description":"Finish"}],
+                "initialIndex":0,"selectionMarker":"checkbox","checkedIndices":[1],"markableCount":2}),
+            json!({"value":" Done "}),
+            " Done ",
+        ),
+        (
+            json!({"method":"select","title":"Pick","options":["x","y"],"selectionMarker":"radio","initialIndex":1}),
+            json!({"value":"x"}),
+            "x",
+        ),
+        (
+            json!({"method":"form","html":"<FORM><INPUT title='x > y' NAME=credential\nTyPe = 'P&#x41;SS&#87;ORD'><input name=other></FORM>"}),
+            secret_form.clone(),
+            "[redacted]",
+        ),
+        (
+            json!({"method":"form","html":"<input type=text TYPE=password name=credential>"}),
+            secret_form,
+            "[redacted]",
+        ),
+        (
+            json!({"method":"form","html":"<!-- <input type=password> --><textarea name=note>password</textarea>"}),
+            json!({"data":{"note":"keep me"}}),
+            r#"{"note":"keep me"}"#,
+        ),
+    ];
+    let mut generation = Value::Null;
+    for (i, (request, fields, feedback_text)) in cases.into_iter().enumerate() {
+        let prompt = format!("prompt-{i}");
+        post(
+            &client,
+            &session,
+            &credential,
+            &json!({
+                "type":"prompt","commandId":prompt,"message":format!("ui request:{request}"),
+                "generation":generation
+            }),
+        )
+        .await;
+        let waiting = wait_runtime(&client, &session, &credential, "waiting_input").await;
+        generation = waiting["generation"].clone();
+        let mut expected = request.as_object().unwrap().clone();
+        let kind = expected.remove("method").unwrap();
+        let text = expected
+            .remove("title")
+            .unwrap_or_else(|| json!("OMP form"));
+        expected.insert("id".into(), json!("question-1"));
+        expected.insert("type".into(), kind);
+        expected.insert("text".into(), text);
+        expected.entry("options").or_insert_with(|| json!([]));
+        assert_eq!(waiting["pendingInputs"], json!([expected]));
+
+        let answer = format!("answer-{i}");
+        let mut command = json!({"type":"respond","commandId":answer,"generation":generation,
+            "inputRequestId":"question-1","secret":false});
+        command
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        post(&client, &session, &credential, &command).await;
+        assert_eq!(
+            terminal(&client, &session, &credential, &answer).await["state"],
+            "succeeded"
+        );
+        wait_operation(
+            &client,
+            &format!("{session}/operations/{prompt}"),
+            &credential,
+            "succeeded",
+        )
+        .await;
+        let mut expected_frame = fields;
+        expected_frame["type"] = json!("extension_ui_response");
+        expected_frame["id"] = json!("question-1");
+        let sent =
+            std::fs::read(std::path::Path::new(&cwd).join("last-input-response.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&sent).unwrap(),
+            expected_frame
+        );
+
+        let receipt = h
+            .store
+            .operation(&client_id, session_id, &answer)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.result, Some(json!({"inputRequestId":"question-1"})));
+        assert!(receipt.error.is_none());
+        let history = get(&client, &format!("{session}/history"), &credential).await;
+        let items = feedback(&history);
+        assert_eq!(items.len(), i + 1);
+        assert_eq!(items[i]["text"], feedback_text);
+        let snapshot = get(&client, &session, &credential).await;
+        assert!(snapshot["timeline"].as_array().unwrap().contains(&items[i]));
+        for surface in [&snapshot, &history] {
+            let wire = surface.to_string();
+            assert!(!wire.contains("sensitive-λ-never-in-history"));
+            assert!(!wire.contains("private-companion-value"));
+        }
+    }
+    command_succeeds(
+        &client,
+        &session,
+        &credential,
+        "stop",
+        json!({"type":"stop_runtime","generation":generation}),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn invalid_expired_and_concurrent_answers_do_not_invent_or_duplicate_feedback() {
     let h = Harness::new(1, vec![]).await;
     let client = reqwest::Client::new();

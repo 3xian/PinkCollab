@@ -289,17 +289,24 @@ These surfaces are composed by `SessionPage`; they are not variants of `SessionD
 
 | Request type | Android presentation | Response |
 | --- | --- | --- |
-| `select` | One button per supplied option | Selected string |
-| `confirm` | Decline and Confirm | Boolean |
-| `editor` | Multiline answer field | Submitted string |
-| `input` or another unrecognized type | Generic answer field | Submitted string |
+| `select` | One row per option with its description and OMP-supplied marker; trailing actions have no marker | Original option string, immediately on tap |
+| `confirm` | Title and message above Decline and Confirm | Boolean |
+| `editor` | Multiline field initialized with the supplied text | Edited string, or the original text if unchanged |
+| `form` (OMP Ask tool) | Form content and editable controls | Values keyed by control name; Submit sends them together |
+| `input` | Answer field with the supplied placeholder; secret inputs are masked | Submitted string |
 | Any displayed request | Cancel action | Explicit cancellation |
 
-The Gateway currently admits `select`, `confirm`, `input`, and `editor` requests. Android projects the first pending input into `session.attention`; it does not render a queue of request cards. Response controls require a connected attached runtime and no input-busy operation. The status strip summarizes waiting; the card owns the actual response.
+The Gateway admits `select`, `confirm`, `input`, `editor`, and `form` requests. Android projects the first pending input into `session.attention`; it does not render a queue of request cards. Response controls require a connected attached runtime and no input-busy operation. The status strip summarizes waiting; the card owns the actual response.
+
+An Ask form uses native controls. In a decision matrix, a control without its own label uses its cell text or column heading. An explicitly selected, disabled “Choose…” placeholder stays selected until the user picks an answer; it contributes no value to the submission.
+
+Submit sends all answers together. A blank required field or nonnumeric text in a number field produces a hint, not a submission failure. Nonnumeric text is sent as entered. Typing a disabled option's value into Other is not a valid alternative. Embedded images and inline SVG can provide visual context; remote URLs and host file paths are not loaded by the client.
+
+Password-bearing forms warn before submission: masking is local to the control, and OMP's Ask tool can include submitted values in its own tool results. Use the provider's authentication flow for credentials instead.
 
 Attention requests use an inset, neutral card with proportional reading text and a distinct question heading. Select options are full-width, left-aligned rows with wrapping labels and at least 48 dp touch targets; tapping still submits the original option string immediately. Cancel is a secondary, trailing action. Connection and operation gating apply to every response control.
 
-Successfully delivered selections, confirmations, text/editor submissions and cancellations leave a `feedback` entry in the conversation. It displays the original question with the exact selected/submitted text, `Confirmed`, `Declined`, or `Cancelled`, under `Your response`. Empty text remains a visible response boundary. Replayed commands do not duplicate entries; rejected, expired or failed deliveries create no answered record. Gateway commits feedback to its local timeline ledger atomically with the successful command receipt, anchors it to the active OMP branch, and merges it into live/history ordering. Records survive reconnect, reopening and Gateway restart without modifying OMP's transcript or claiming that the model acknowledged the answer. Existing responses from before this feature are not reconstructed.
+Successfully delivered responses leave a `feedback` entry under `Your response`. Ordinary answers retain their exact text, including an empty string; confirmations and cancellations record the outcome. Secret inputs and forms containing a password field record only that a private answer was submitted. Password drafts are not restored from Android saved UI state. Replayed commands do not duplicate entries; rejected, expired or failed deliveries create no answered record. Gateway commits feedback to its local timeline ledger atomically with the successful command receipt and anchors it to the active OMP branch. Records survive reconnect, reopening and Gateway restart; the entry does not imply that the model acknowledged the answer.
 
 ### 7.2 Command receipt notices
 

@@ -21,6 +21,7 @@ sealed interface AttentionType {
     data object Select : AttentionType
     data object Confirm : AttentionType
     data object Editor : AttentionType
+    data object Form : AttentionType
     data class Other(val wire: String) : AttentionType
 
     companion object {
@@ -28,12 +29,30 @@ sealed interface AttentionType {
             "select" -> Select
             "confirm" -> Confirm
             "editor" -> Editor
+            "form" -> Form
             else -> Other(raw)
         }
     }
 }
 
-data class Attention(val id: String, val type: AttentionType, val text: String, val options: List<String>)
+enum class SelectionMarker { Radio, Checkbox }
+
+data class Attention(
+    val id: String,
+    val type: AttentionType,
+    val text: String,
+    val options: List<String>,
+    val html: String = "",
+    val secret: Boolean = false,
+    val placeholder: String? = null,
+    val message: String? = null,
+    val prefill: String? = null,
+    val optionDescriptions: List<String?> = emptyList(),
+    val initialIndex: Int? = null,
+    val selectionMarker: SelectionMarker? = null,
+    val checkedIndices: Set<Int> = emptySet(),
+    val markableCount: Int? = null,
+)
 data class ModelInfo(
     val provider: String,
     val id: String,
@@ -265,7 +284,27 @@ fun Host.json() = JSONObject().put("id", id).put("name", name).put("os", os).put
 fun JSONObject.session(runtime: JSONObject? = null): Session {
     require(optString("origin", "managed") != "discovered" || runtime == null) { "Discovered session has a runtime" }
     val pending = runtime?.optJSONArray("pendingInputs")?.objects().orEmpty()
-    val a = pending.firstOrNull()?.let { Attention(it.getString("id"), AttentionType.fromWire(it.getString("type")), it.optString("text"), it.optJSONArray("options")?.strings().orEmpty()) }
+    val a = pending.firstOrNull()?.let { request ->
+        Attention(
+            id = request.getString("id"), type = AttentionType.fromWire(request.getString("type")), text = request.optString("text"),
+            options = request.optJSONArray("options")?.strings().orEmpty(), html = request.optString("html"),
+            secret = request.optBoolean("secret"), placeholder = request.opt("placeholder") as? String,
+            message = request.opt("message") as? String, prefill = request.opt("prefill") as? String,
+            optionDescriptions = request.optJSONArray("optionDetails")?.let { details ->
+                List(details.length()) { details.optJSONObject(it)?.opt("description") as? String }
+            }.orEmpty(),
+            initialIndex = request.opt("initialIndex") as? Int,
+            selectionMarker = when (request.opt("selectionMarker")) {
+                "radio" -> SelectionMarker.Radio
+                "checkbox" -> SelectionMarker.Checkbox
+                else -> null
+            },
+            checkedIndices = request.optJSONArray("checkedIndices")?.let { indices ->
+                (0 until indices.length()).mapNotNullTo(mutableSetOf<Int>()) { indices.opt(it) as? Int }
+            }.orEmpty(),
+            markableCount = (request.opt("markableCount") as? Number)?.toLong()?.coerceIn(0, Int.MAX_VALUE.toLong())?.toInt(),
+        )
+    }
     val status = when (runtime?.getString("state")) {
         "starting" -> SessionStatus.Starting
         "stopping" -> SessionStatus.Stopping

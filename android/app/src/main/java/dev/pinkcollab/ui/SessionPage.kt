@@ -338,7 +338,13 @@ internal fun SessionPage(
                             }
                         }
                     }
-                    session.attention?.let { attention -> item(key = "attention") { AttentionCard(attention, !activity.inputBusy && attached, onRespond) } }
+                    session.attention?.let { attention ->
+                        item(key = "attention") {
+                            key(session.hostId, session.id, session.generation) {
+                                AttentionCard(attention, !activity.inputBusy && attached, onRespond)
+                            }
+                        }
+                    }
                     if (historyError != null) item(key = "history-failed") {
                         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)) {
                             Text(historyError, color = TextMid,

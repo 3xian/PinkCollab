@@ -95,6 +95,7 @@ internal class CommandDispatcher(
                     .also {
                         if (input.has("value")) it.put("value", input.getString("value"))
                         if (input.has("confirmed")) it.put("confirmed", input.getBoolean("confirmed"))
+                        if (input.has("data")) it.put("data", input.getJSONObject("data"))
                         if (input.has("cancelled")) it.put("cancelled", input.getBoolean("cancelled"))
                     }
                 else -> throw IllegalArgumentException("Unknown command")

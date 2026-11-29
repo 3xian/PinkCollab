@@ -248,6 +248,7 @@ impl SessionController {
                 !reference.is_empty(),
                 "OMP did not provide a session reference"
             );
+            runtime.drain_output().await?;
             // Serialize only the durable mapping/state commit with feedback and history.
             // No RPC may run under this gate: the bounded output queue needs its consumer.
             let _feedback_order = self.feedback_order.lock().await;

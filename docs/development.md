@@ -91,6 +91,7 @@ Prefer a wireless physical device; use an emulator when needed. Unit tests need 
 | --- | --- |
 | Activity timeline | `ActivityGroupDeviceTest`, `ActivityTimelineSessionDeviceTest`: mixed tools, focused previews, manual disclosure, reply/settlement/disconnect folding, earlier-turn isolation and enlarged text |
 | Work status and cards | `SessionWorkStatusDeviceTest`, `TasksPagerBarDeviceTest`: timeline-only active actions, composer timing/speed, offline status and speed restoration after reconnect, attention and long status labels |
+| Ask forms | `AskFormDeviceTest`, `AttentionMetadataDeviceTest`: submitted data, disabled placeholders, advisory constraints, selection metadata and password draft restoration |
 | Markdown | `SessionMarkdownDeviceTest`: tables, links, exact source copying, independent layouts, typography reflow and reading-position/follow-latest behavior |
 | Insets | `DirectoryBrowserDeviceTest`: keyboard transitions, create-button clearance, touch delivery and return to the home header |
 | Slash commands | `SlashCommandsDeviceTest`: alias filtering, canonical insertion without auto-send, normal Send, catalog errors/retry, empty/unknown results and stale-generation hiding |

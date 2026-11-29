@@ -46,12 +46,8 @@ pub enum Command {
     Respond {
         generation: String,
         input_request_id: String,
-        #[serde(default)]
-        value: Option<String>,
-        #[serde(default)]
-        confirmed: Option<bool>,
-        #[serde(default)]
-        cancelled: bool,
+        #[serde(flatten)]
+        answer: InputAnswer,
     },
     SelectModel {
         generation: String,
@@ -72,6 +68,37 @@ pub enum Command {
         thinking_level: Option<String>,
         fast_mode_enabled: Option<bool>,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InputAnswer {
+    value: Option<String>,
+    confirmed: Option<bool>,
+    #[serde(default)]
+    cancelled: bool,
+    #[serde(
+        default,
+        deserialize_with = "form_data",
+        skip_serializing_if = "Option::is_none"
+    )]
+    data: Option<Value>,
+}
+
+fn form_data<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Value>, D::Error> {
+    let data = Value::deserialize(input)?;
+    if data.as_object().is_some_and(|fields| {
+        fields.values().all(|field| match field {
+            Value::String(_) | Value::Number(_) => true,
+            Value::Array(values) => values.iter().all(Value::is_string),
+            _ => false,
+        })
+    }) {
+        Ok(Some(data))
+    } else {
+        Err(serde::de::Error::custom(
+            "data must be an object of strings, numbers or string arrays",
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -117,16 +144,25 @@ impl Command {
             Self::Respond {
                 generation,
                 input_request_id,
-                value,
-                ..
+                answer,
             } => {
                 ensure!(
                     !generation.is_empty() && !input_request_id.is_empty(),
                     "generation and input request required"
                 );
                 ensure!(
-                    value.as_ref().is_none_or(|value| value.len() <= 262144),
+                    answer
+                        .value
+                        .as_ref()
+                        .is_none_or(|value| value.len() <= 262144),
                     "answer too large"
+                );
+                ensure!(
+                    answer.data.is_none()
+                        || (!answer.cancelled
+                            && answer.value.is_none()
+                            && answer.confirmed.is_none()),
+                    "Form data cannot be combined with another answer"
                 );
             }
             Self::SelectModel {
@@ -600,19 +636,10 @@ impl SessionController {
             Command::Respond {
                 generation,
                 input_request_id,
-                value,
-                confirmed,
-                cancelled,
+                answer,
             } => {
-                self.deliver_response(
-                    receipt,
-                    &generation,
-                    &input_request_id,
-                    value,
-                    confirmed,
-                    cancelled,
-                )
-                .await
+                self.deliver_response(receipt, &generation, &input_request_id, answer)
+                    .await
             }
             Command::ApplyModelSettings {
                 generation,

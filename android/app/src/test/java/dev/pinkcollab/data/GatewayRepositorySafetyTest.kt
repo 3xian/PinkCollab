@@ -489,6 +489,24 @@ class GatewayRepositorySafetyTest {
         checkScoped { it.respond("host", "session", AttentionResponse.Value("input-1", "answer")) }
     }
 
+    @Test fun form_response_posts_typed_fields_for_the_pending_input() = runBlocking {
+        val host = PairedHost(Host("host", "Host", "", "", ""), "https://host", "credential", "client")
+        val transport = RecordingTransport(::accepted)
+        val dispatcher = CommandDispatcher(MutableStateFlow(runtimeState(host, "run")), { host }, transport,
+            MemoryOutbox(), HostCommandGate())
+        val data = JSONObject("""{"count":3,"plan":"minimal","checks":["build","lint"]}""")
+
+        dispatcher.respond("host", "session", AttentionResponse.Form("form-1", data))
+
+        val post = transport.posts.single()
+        assertEquals("form-1", post.getString("inputRequestId"))
+        assertEquals("run", post.getString("generation"))
+        val saved = post.getJSONObject("data")
+        assertEquals(3, saved.get("count"))
+        assertEquals("minimal", saved.getString("plan"))
+        assertEquals(listOf("build", "lint"), saved.getJSONArray("checks").strings())
+    }
+
     @Test fun runtime_commands_use_the_same_host_summary_fallback() = runBlocking {
         val host = PairedHost(Host("host", "Host", "", "", ""), "https://host", "credential", "client")
         val state = MutableStateFlow(runtimeState(host, "run-a").copy(details = emptyMap()))

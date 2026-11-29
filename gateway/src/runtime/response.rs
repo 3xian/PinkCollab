@@ -8,21 +8,16 @@ impl SessionController {
         receipt: &mut OperationRecord,
         generation: &str,
         input_request_id: &str,
-        value: Option<String>,
-        confirmed: Option<bool>,
-        cancelled: bool,
+        answer: InputAnswer,
     ) -> std::result::Result<CommandResult, CommandFailure> {
         // The writer acknowledges transport delivery independently of apply_frame.
         // This gate orders answers and history, not process termination or snapshots.
         let _feedback = self.feedback_order.lock().await;
-        let (attention, text, reference) = {
+        let (frame, text, detail, reference) = {
             let state = self.state.lock().await;
             let (_, attention, reference) = response_target(&state, generation, input_request_id)?;
-            (
-                attention.clone(),
-                answer_text(attention, value.as_deref(), confirmed, cancelled)?,
-                reference.to_owned(),
-            )
+            let (frame, text) = response_frame(attention, answer)?;
+            (frame, text, attention.text.clone(), reference.to_owned())
         };
         self.bind_generation(receipt, generation).await?;
         let lookup_session = receipt.session_id.clone();
@@ -59,14 +54,6 @@ impl SessionController {
                 "Session history reference changed before response",
             ));
         }
-        let mut frame = json!({"type":"extension_ui_response","id":attention.id});
-        if cancelled {
-            frame["cancelled"] = json!(true);
-        } else if attention.kind == "confirm" {
-            frame["confirmed"] = json!(confirmed);
-        } else {
-            frame["value"] = json!(value.unwrap_or_default());
-        }
         // Revalidate after disk work; Stop may have changed or exited the generation.
         let runtime = {
             let state = self.state.lock().await;
@@ -85,7 +72,7 @@ impl SessionController {
             message_key: None,
             kind: "feedback".into(),
             text,
-            detail: attention.text,
+            detail,
             tool: None,
             timestamp,
         };
@@ -203,34 +190,70 @@ fn response_target<'a>(
     Ok((runtime, attention, reference))
 }
 
-fn answer_text(
+fn response_frame(
     attention: &Attention,
-    value: Option<&str>,
-    confirmed: Option<bool>,
-    cancelled: bool,
-) -> std::result::Result<String, CommandFailure> {
-    if cancelled {
-        return Ok("Cancelled".into());
-    }
-    match attention.kind.as_str() {
-        "select" => value
-            .filter(|value| {
-                attention
-                    .options
-                    .iter()
-                    .any(|option| option.as_str() == *value)
-            })
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                CommandFailure::failed("invalid_answer", "Answer must match a select option")
-            }),
-        "confirm" => confirmed
-            .map(|confirmed| if confirmed { "Confirmed" } else { "Declined" }.to_owned())
-            .ok_or_else(|| CommandFailure::failed("invalid_answer", "Confirmed boolean required")),
-        "input" | "editor" => Ok(value.unwrap_or_default().to_owned()),
-        _ => Err(CommandFailure::failed(
+    answer: InputAnswer,
+) -> std::result::Result<(Value, String), CommandFailure> {
+    let mut frame = json!({"type":"extension_ui_response","id":attention.id});
+    let text = if answer.cancelled {
+        frame["cancelled"] = Value::Bool(true);
+        "Cancelled".into()
+    } else if attention.kind == "form" {
+        let data = answer
+            .data
+            .ok_or_else(|| CommandFailure::failed("invalid_answer", "Form data required"))?;
+        let text = data.to_string();
+        if text.len() > 262144 {
+            return Err(CommandFailure::failed("invalid_answer", "Answer too large"));
+        }
+        frame["data"] = data;
+        if attention.sensitive_form {
+            "[redacted]".into()
+        } else {
+            text
+        }
+    } else if answer.data.is_some() {
+        return Err(CommandFailure::failed(
             "invalid_answer",
-            "Unsupported input request",
-        )),
-    }
+            "Not a form request",
+        ));
+    } else {
+        match attention.kind.as_str() {
+            "confirm" => {
+                let confirmed = answer.confirmed.ok_or_else(|| {
+                    CommandFailure::failed("invalid_answer", "Confirmed boolean required")
+                })?;
+                frame["confirmed"] = Value::Bool(confirmed);
+                if confirmed { "Confirmed" } else { "Declined" }.into()
+            }
+            "select" | "input" | "editor" => {
+                if attention.kind == "select"
+                    && !answer
+                        .value
+                        .as_ref()
+                        .is_some_and(|v| attention.options.contains(v))
+                {
+                    return Err(CommandFailure::failed(
+                        "invalid_answer",
+                        "Answer must match a select option",
+                    ));
+                }
+                let value = answer.value.unwrap_or_default();
+                let text = if attention.secret == Some(true) {
+                    "[redacted]".into()
+                } else {
+                    value.clone()
+                };
+                frame["value"] = Value::String(value);
+                text
+            }
+            _ => {
+                return Err(CommandFailure::failed(
+                    "invalid_answer",
+                    "Unsupported input request",
+                ));
+            }
+        }
+    };
+    Ok((frame, text))
 }

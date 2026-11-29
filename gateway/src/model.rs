@@ -10,7 +10,8 @@ pub struct Host {
     pub omp_version: String,
     pub gateway_version: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Attention {
     pub id: String,
     #[serde(rename = "type")]
@@ -18,6 +19,43 @@ pub struct Attention {
     pub text: String,
     #[serde(default)]
     pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub option_details: Option<Vec<OptionDetail>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_index: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_marker: Option<SelectionMarker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_indices: Option<Vec<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markable_count: Option<i64>,
+    #[serde(skip)]
+    pub(crate) sensitive_form: bool,
+    #[serde(skip)]
+    pub(crate) form_wire_bytes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OptionDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SelectionMarker {
+    Radio,
+    Checkbox,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

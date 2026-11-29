@@ -146,7 +146,6 @@ impl SessionController {
         self.publish_local_timeline(generation, item).await;
     }
 
-    // Both callers hold feedback_order and pass only an already-durable record.
     pub(super) async fn publish_local_timeline(&self, generation: &str, item: TimelineItem) {
         let mut state = self.state.lock().await;
         if state

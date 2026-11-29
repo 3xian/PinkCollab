@@ -1,7 +1,165 @@
 use super::*;
 
+fn project_input(frame: &mut Value) -> Option<Attention> {
+    fn take<T: serde::de::DeserializeOwned>(frame: &mut Value, field: &str) -> Option<T> {
+        serde_json::from_value(frame.get_mut(field)?.take()).ok()
+    }
+    let method = frame["method"].as_str()?;
+    if !matches!(method, "select" | "confirm" | "input" | "editor" | "form")
+        || omp::string(frame, "id").is_empty()
+    {
+        return None;
+    }
+    let mut input = Attention {
+        kind: take(frame, "method")?,
+        id: take(frame, "id")?,
+        ..Default::default()
+    };
+    if input.kind == "form" {
+        input.html = take(frame, "html");
+        input.text = "OMP form".into();
+        return Some(input);
+    }
+    input.text = take(frame, "title").unwrap_or_default();
+    if let Some(Value::Array(options)) = frame.get_mut("options").map(Value::take) {
+        input.options = options
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+    }
+    match input.kind.as_str() {
+        "input" => {
+            input.secret = frame.get("secret").map(|v| v.as_bool().unwrap_or(true));
+            input.placeholder = take(frame, "placeholder");
+        }
+        "confirm" => input.message = take(frame, "message"),
+        "editor" => input.prefill = take(frame, "prefill"),
+        "select" => {
+            input.option_details = take(frame, "optionDetails");
+            input.initial_index = take(frame, "initialIndex");
+            input.selection_marker = take(frame, "selectionMarker");
+            input.checked_indices = take(frame, "checkedIndices");
+            input.markable_count = take(frame, "markableCount");
+        }
+        _ => unreachable!(),
+    }
+    Some(input)
+}
+
+const PENDING_FORM_LIMIT: usize = 512 * 1024;
+
+fn form_wire_bytes(input: &Attention, pending: &[Attention]) -> Result<usize, &'static str> {
+    struct Size(usize);
+    impl std::io::Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let html = input.html.as_ref().ok_or("the request has no HTML")?;
+    let used = 2 + pending
+        .iter()
+        .map(|item| item.form_wire_bytes)
+        .sum::<usize>();
+    let available = PENDING_FORM_LIMIT.saturating_sub(used);
+    let too_large = "pending forms would exceed the 512 KiB limit";
+    if input.id.len() + html.len() > available {
+        return Err(too_large);
+    }
+    let mut size = Size(1);
+    serde_json::to_writer(&mut size, input).expect("serializable attention");
+    if size.0 > available {
+        return Err(too_large);
+    }
+    Ok(size.0)
+}
+
+fn form_requires_redaction(html: &str) -> bool {
+    use html5ever::{ParseOpts, parse_document, tendril::TendrilSink};
+    use scraper::{Html, html::HtmlTreeSink};
+
+    let mut opts = ParseOpts::default();
+    opts.tree_builder.iframe_srcdoc = true;
+    opts.tree_builder.scripting_enabled = false;
+    let doc = parse_document(HtmlTreeSink::new(Html::new_document()), opts).one(html);
+    !doc.errors.is_empty()
+        || doc.tree.nodes().any(|node| {
+            node.value().as_element().is_some_and(|el| {
+                el.name() == "input"
+                    && el
+                        .attr("type")
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("password"))
+            })
+        })
+}
+
 impl SessionController {
-    pub(super) async fn apply_frame(self: &Arc<Self>, generation: &str, frame: Value) {
+    async fn admit_form(&self, generation: &str, input: &mut Attention) -> bool {
+        let (runtime, reason) = {
+            let state = self.state.lock().await;
+            let Some(runtime) = state
+                .runtime
+                .as_ref()
+                .filter(|r| r.generation == generation)
+            else {
+                return false;
+            };
+            let Some(snapshot) = &state.projection else {
+                return false;
+            };
+            if snapshot
+                .pending_inputs
+                .iter()
+                .any(|item| item.id == input.id)
+            {
+                return false;
+            }
+            let reason = match snapshot.phase.as_str() {
+                "starting" => "forms cannot be answered during runtime startup",
+                "ready" => match form_wire_bytes(input, &snapshot.pending_inputs) {
+                    Ok(size) => {
+                        input.form_wire_bytes = size;
+                        drop(state);
+                        input.sensitive_form =
+                            form_requires_redaction(input.html.as_deref().unwrap());
+                        return true;
+                    }
+                    Err(reason) => reason,
+                },
+                _ => return false,
+            };
+            (runtime.process.clone(), reason)
+        };
+        let text = match runtime.cancel_form(std::mem::take(&mut input.id)).await {
+            Ok(()) => format!("Gateway cancelled an OMP form: {reason}."),
+            Err(error) => {
+                format!("Gateway could not deliver OMP form cancellation ({reason}): {error}.")
+            }
+        };
+        self.publish_local_timeline(
+            generation,
+            TimelineItem {
+                id: crate::storage::id("notice_"),
+                source_id: None,
+                message_key: None,
+                kind: "system".into(),
+                text,
+                detail: "OMP form".into(),
+                tool: None,
+                timestamp: Utc::now(),
+            },
+        )
+        .await;
+        false
+    }
+
+    pub(super) async fn apply_frame(self: &Arc<Self>, generation: &str, mut frame: Value) {
         // Answer-triggered frames follow durable feedback publication. Exit/Stop
         // bypass this gate, so a stalled writer cannot delay termination.
         let _feedback = self.feedback_order.lock().await;
@@ -93,6 +251,17 @@ impl SessionController {
             }
             return;
         }
+        let mut pending_input = if kind == "extension_ui_request" {
+            project_input(&mut frame)
+        } else {
+            None
+        };
+        if let Some(input) = pending_input.as_mut()
+            && input.kind == "form"
+            && !self.admit_form(generation, input).await
+        {
+            return;
+        }
         let mut state = self.state.lock().await;
         if state
             .runtime
@@ -121,29 +290,15 @@ impl SessionController {
                 state.settled_revision = state.settled_revision.wrapping_add(1);
             }
             "extension_ui_request" => {
-                let method = omp::string(&frame, "method");
                 if let Some(snapshot) = state.projection.as_mut() {
-                    if ["select", "confirm", "input", "editor"].contains(&method) {
-                        let request_id = omp::string(&frame, "id");
-                        if !snapshot.pending_inputs.iter().any(|a| a.id == request_id) {
-                            snapshot.pending_inputs.push(Attention {
-                                id: request_id.into(),
-                                kind: method.into(),
-                                text: omp::string(&frame, "title").into(),
-                                options: frame["options"]
-                                    .as_array()
-                                    .map(|items| {
-                                        items
-                                            .iter()
-                                            .filter_map(Value::as_str)
-                                            .map(str::to_owned)
-                                            .collect()
-                                    })
-                                    .unwrap_or_default(),
-                            });
+                    if let Some(input) = pending_input {
+                        if (input.kind != "form" || snapshot.phase == "ready")
+                            && !snapshot.pending_inputs.iter().any(|a| a.id == input.id)
+                        {
+                            snapshot.pending_inputs.push(input);
                             changed_runtime = true;
                         }
-                    } else if method == "cancel" {
+                    } else if omp::string(&frame, "method") == "cancel" {
                         let before = snapshot.pending_inputs.len();
                         snapshot
                             .pending_inputs

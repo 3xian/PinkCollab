@@ -6,6 +6,15 @@ fn emit(value: Value) {
     println!("{value}");
     std::io::stdout().flush().unwrap();
 }
+
+fn await_form_cancellation(id: &str, lines: &mut impl Iterator<Item = std::io::Result<String>>) {
+    emit(json!({"type":"extension_ui_request","method":"form","id":id,"html":"<input name=q>"}));
+    let response = lines.next().unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap(),
+        json!({"type":"extension_ui_response","id":id,"cancelled":true})
+    );
+}
 /// Writes an endless unterminated line for 20 seconds: enough for a reader that buffers without a
 /// bound to keep growing, while a bounded one rejects the frame immediately.
 fn flood_stdout() -> ! {
@@ -419,6 +428,11 @@ fn main() {
             64 * 1024 * 1024
         };
     let mut negotiated = false;
+    let mut lines = std::io::stdin().lock().lines();
+    let mut startup_forms = args.iter().any(|arg| arg == "--startup-forms");
+    if startup_forms {
+        await_form_cancellation("before-ready", &mut lines);
+    }
     if v2 {
         emit(
             json!({"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],
@@ -439,7 +453,7 @@ fn main() {
         std::thread::sleep(std::time::Duration::from_secs(300));
         return;
     }
-    for line in std::io::stdin().lock().lines() {
+    while let Some(line) = lines.next() {
         let Ok(line) = line else {
             break;
         };
@@ -505,6 +519,9 @@ fn main() {
         };
         match frame["type"].as_str().unwrap_or_default() {
             "get_state" => {
+                if std::mem::take(&mut startup_forms) {
+                    await_form_cancellation("before-state", &mut lines);
+                }
                 if args.iter().any(|arg| arg == "--startup-event-burst") {
                     for _ in 0..3 {
                         emit(json!({"type":"available_commands_update","commands":[]}));
@@ -720,6 +737,31 @@ fn main() {
                         pending_prompt_id = None;
                     } else if args.iter().any(|arg| arg == "--stall-input-on-attention") {
                         std::thread::sleep(std::time::Duration::from_secs(300));
+                    }
+                } else if let Some(request) = message.strip_prefix("ui request:") {
+                    let mut request: Value = serde_json::from_str(request).unwrap();
+                    request["type"] = json!("extension_ui_request");
+                    request["id"] = json!("question-1");
+                    emit(request);
+                } else if let Some(html) = message.strip_prefix("ask form:") {
+                    emit(
+                        json!({"type":"extension_ui_request","method":"form","id":"form-1",
+                        "html":html,"timeout":30000}),
+                    );
+                } else if message == "ask oversized form" {
+                    emit_chunked(
+                        json!({"type":"extension_ui_request","method":"form","id":"oversized",
+                        "html":"界".repeat(2_800_000)}),
+                    );
+                } else if message == "ask unwriteable form cancellation" {
+                    emit_chunked(json!({"type":"extension_ui_request","method":"form",
+                        "id":"界".repeat(360_000),"html":"<input name=q>"}));
+                } else if message == "ask aggregate forms" {
+                    let html = "\"".repeat(128 * 1024);
+                    for id in ["kept", "over-budget"] {
+                        emit(
+                            json!({"type":"extension_ui_request","method":"form","id":id,"html":html}),
+                        );
                     }
                 } else if message == "hold" {
                 } else if message == "token speed" || message == "invalid token speed" {

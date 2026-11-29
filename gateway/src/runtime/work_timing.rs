@@ -132,7 +132,7 @@ mod tests {
             id: "a".into(),
             kind: "confirm".into(),
             text: "?".into(),
-            options: vec![],
+            ..Default::default()
         }
     }
 

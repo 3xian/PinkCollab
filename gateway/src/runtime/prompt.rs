@@ -109,7 +109,7 @@ mod tests {
             id: "input".into(),
             kind: "confirm".into(),
             text: "Continue?".into(),
-            options: vec![],
+            ..Default::default()
         });
         assert_eq!(route(Some(&snapshot)).unwrap_err().code, "input_pending");
         snapshot.phase = "stopping".into();

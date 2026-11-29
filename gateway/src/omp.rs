@@ -695,6 +695,15 @@ impl Runtime {
 
     pub async fn write(&self, frame: Value) -> Result<()> {
         self.wait_ready().await?;
+        self.write_stdin(frame).await
+    }
+
+    pub(crate) async fn cancel_form(&self, request_id: String) -> Result<()> {
+        self.write_stdin(json!({"type":"extension_ui_response","id":request_id,"cancelled":true}))
+            .await
+    }
+
+    async fn write_stdin(&self, frame: Value) -> Result<()> {
         let (ack, rx) = oneshot::channel();
         self.input
             .send((frame, ack))
